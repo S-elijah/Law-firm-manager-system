@@ -56,7 +56,7 @@
 | **Charts** | Matplotlib, Plotly |
 | **Calendar** | [streamlit-calendar](https://github.com/imxiaoyu/streamlit-calendar) |
 | **PDF Generation** | ReportLab |
-|| **Authentication** | PBKDF2-HMAC-SHA256 password hashing (Python standard library) |
+| **Authentication** | PBKDF2-HMAC-SHA256 password hashing (Python standard library) |
 | **Version Control** | Git / GitHub |
 | **Deployment** | [Streamlit Cloud](https://streamlit.io/cloud) |
 
