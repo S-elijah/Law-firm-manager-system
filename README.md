@@ -56,11 +56,18 @@
 | **Charts** | Matplotlib, Plotly |
 | **Calendar** | [streamlit-calendar](https://github.com/imxiaoyu/streamlit-calendar) |
 | **PDF Generation** | ReportLab |
-| **Authentication** | Custom (username/password hashed) |
+|| **Authentication** | PBKDF2-HMAC-SHA256 password hashing (Python standard library) |
 | **Version Control** | Git / GitHub |
 | **Deployment** | [Streamlit Cloud](https://streamlit.io/cloud) |
 
 ---
+
+### Authentication and Security
+
+On first launch with an empty database, create the administrator using a password you choose. There is no seeded login or public signup after setup; an authenticated administrator creates later accounts. Existing accounts and case data are retained. Legacy SHA-256 password hashes are upgraded after a successful login; the historical built-in admin credential, if still present, requires an immediate password change. New passwords must be at least 12 characters with at least three character categories.
+
+See [SECURITY.md](SECURITY.md) for the migration details, setup caveats, and deployment security limitations. This app stores sensitive legal records; application login alone is not an internet-facing production security boundary.
+
 ---
 
 ###  Connect with Us
