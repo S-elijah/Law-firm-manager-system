@@ -9,7 +9,6 @@ import os
 import sys
 import json
 import sqlite3
-import hashlib
 import shutil
 import logging
 import datetime
@@ -28,6 +27,18 @@ from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, Tabl
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib import colors
 from reportlab.lib.units import inch
+from auth_security import (
+    authenticate_user as authenticate_user_record,
+    bootstrap_admin as bootstrap_admin_record,
+    change_password as change_password_record,
+    create_user as create_user_record,
+    delete_user as delete_user_record,
+    ensure_auth_schema,
+    get_session_user as get_session_user_record,
+    set_settings_for_admin,
+    refresh_session_claims,
+    user_count,
+)
 
 # ---------- Configuration ----------
 DB_FILE = "law_firm.db"
@@ -141,17 +152,11 @@ def create_tables(conn):
             value TEXT
         );
     """)
+    ensure_auth_schema(conn)
     # Insert default settings if not exists
     cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('firm_name', 'My Law Firm')")
     cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('default_rate', '150.0')")
     cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('next_invoice_number', '1')")
-    # Create default admin user if no users exist
-    cursor.execute("SELECT COUNT(*) FROM users")
-    if cursor.fetchone()[0] == 0:
-        default_hash = hashlib.sha256("admin".encode()).hexdigest()
-        cursor.execute("INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)",
-                       ("admin", default_hash, "admin"))
-        logger.info("Created default admin user (username: admin, password: admin)")
     conn.commit()
 
 def get_next_invoice_number():
@@ -173,34 +178,52 @@ def increment_invoice_number():
 # ---------- User & Password Management ----------
 def authenticate_user(username, password):
     conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, password_hash, role FROM users WHERE username = ?", (username,))
-    row = cursor.fetchone()
-    conn.close()
-    if row:
-        if hashlib.sha256(password.encode()).hexdigest() == row["password_hash"]:
-            return row["id"], row["role"]
-    return None, None
-
-def create_user(username, password, role="staff"):
-    conn = get_db_connection()
-    cursor = conn.cursor()
     try:
-        cursor.execute("INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)",
-                       (username, hashlib.sha256(password.encode()).hexdigest(), role))
-        conn.commit()
-        return True
-    except sqlite3.IntegrityError:
-        return False
+        return authenticate_user_record(conn, username, password)
     finally:
         conn.close()
 
-def delete_user(user_id):
+def get_authenticated_user(user_id):
     conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM users WHERE id = ?", (user_id,))
-    conn.commit()
-    conn.close()
+    try:
+        return get_session_user_record(conn, user_id)
+    finally:
+        conn.close()
+
+def has_users():
+    conn = get_db_connection()
+    try:
+        return user_count(conn) > 0
+    finally:
+        conn.close()
+
+def bootstrap_first_admin(username, password):
+    conn = get_db_connection()
+    try:
+        return bootstrap_admin_record(conn, username, password)
+    finally:
+        conn.close()
+
+def create_user(username, password, role="staff", actor_user_id=None):
+    conn = get_db_connection()
+    try:
+        return create_user_record(conn, username, password, role, actor_user_id)
+    finally:
+        conn.close()
+
+def change_user_password(user_id, new_password):
+    conn = get_db_connection()
+    try:
+        return change_password_record(conn, user_id, new_password)
+    finally:
+        conn.close()
+
+def delete_user(user_id, actor_user_id):
+    conn = get_db_connection()
+    try:
+        return delete_user_record(conn, user_id, actor_user_id)
+    finally:
+        conn.close()
 
 def get_all_users():
     conn = get_db_connection()
@@ -219,12 +242,12 @@ def get_setting(key, default=None):
         return row["value"]
     return default
 
-def set_setting(key, value):
+def set_settings(values, actor_user_id):
     conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value))
-    conn.commit()
-    conn.close()
+    try:
+        return set_settings_for_admin(conn, values, actor_user_id)
+    finally:
+        conn.close()
 
 def get_client_name(client_id):
     conn = get_db_connection()
@@ -365,28 +388,88 @@ if "role" not in st.session_state:
     st.session_state.role = "staff"
 if "page" not in st.session_state:
     st.session_state.page = "Dashboard"
+if "password_change_required" not in st.session_state:
+    st.session_state.password_change_required = False
 
-# ----- Login (using username/password) -----
+# Refresh all session claims from the database on every Streamlit rerun.
+session_error = None
+if st.session_state.authenticated:
+    try:
+        account = get_authenticated_user(st.session_state.user_id)
+    except Exception:
+        logger.exception("Unable to validate the active user session")
+        account = None
+        session_error = "Your session could not be verified. Please sign in again."
+    if not refresh_session_claims(st.session_state, account) and session_error is None:
+        session_error = "Your account is no longer available. Please sign in again."
+
+# ----- First-run setup / Login -----
 if not st.session_state.authenticated:
+    if session_error:
+        st.warning(session_error)
+    if not has_users():
+        st.subheader("🔐 Create the initial administrator")
+        st.info("No accounts exist yet. Initial setup is available once; later accounts require an administrator.")
+        with st.form("initial_admin_form"):
+            username = st.text_input("Administrator username")
+            password = st.text_input("Choose a strong password", type="password")
+            confirm_password = st.text_input("Confirm password", type="password")
+            submitted = st.form_submit_button("Create administrator")
+            if submitted:
+                if password != confirm_password:
+                    st.error("The passwords do not match.")
+                else:
+                    try:
+                        if bootstrap_first_admin(username, password):
+                            st.success("Administrator created. Sign in with the credentials you chose.")
+                            st.rerun()
+                        else:
+                            st.error("Initial setup is no longer available because an account already exists.")
+                    except ValueError as exc:
+                        st.error(str(exc))
+        st.stop()
+
     st.subheader("🔐 Login")
     username = st.text_input("Username")
     password = st.text_input("Password", type="password")
     if st.button("Login"):
         if username and password:
-            user_id, role = authenticate_user(username, password)
+            user_id, role, must_change_password = authenticate_user(username, password)
             if user_id:
                 st.session_state.authenticated = True
                 st.session_state.user_id = user_id
                 st.session_state.role = role
                 st.session_state.username = username
+                st.session_state.password_change_required = must_change_password
                 logger.info(f"User {username} logged in")
                 st.rerun()
             else:
                 st.error("Invalid username or password.")
         else:
             st.warning("Please enter username and password.")
-    # Optional: show hint about default admin
-    st.info("Default admin: username `admin`, password `admin`")
+    st.stop()
+
+# Historical built-in credentials are accepted only to reach this mandatory password-change screen.
+if st.session_state.password_change_required:
+    st.header("Change your password before continuing")
+    st.warning("This account used the historical default credential. Choose a new strong password to unlock the app.")
+    with st.form("forced_password_change_form"):
+        new_password = st.text_input("New password", type="password")
+        confirm_password = st.text_input("Confirm new password", type="password")
+        submitted = st.form_submit_button("Save new password")
+        if submitted:
+            if new_password != confirm_password:
+                st.error("The passwords do not match.")
+            else:
+                try:
+                    if change_user_password(st.session_state.user_id, new_password):
+                        st.session_state.password_change_required = False
+                        st.success("Password updated.")
+                        st.rerun()
+                    else:
+                        st.error("Password could not be updated. Please sign in again.")
+                except ValueError as exc:
+                    st.error(str(exc))
     st.stop()
 
 # ----- Main App (authenticated) -----
@@ -406,7 +489,9 @@ if choice != st.session_state.page:
 if st.sidebar.button("Logout"):
     st.session_state.authenticated = False
     st.session_state.user_id = None
+    st.session_state.username = None
     st.session_state.role = "staff"
+    st.session_state.password_change_required = False
     st.rerun()
 
 firm_name = get_setting("firm_name", "My Law Firm")
@@ -1157,16 +1242,24 @@ elif st.session_state.page == "Reports":
 # ---------- Settings ----------
 elif st.session_state.page == "Settings":
     st.header("⚙️ Settings")
-    with st.form("settings_form"):
-        firm = st.text_input("Firm Name", value=get_setting("firm_name", "My Law Firm"))
-        default_rate = st.number_input("Default Hourly Rate ($)", value=float(get_setting("default_rate", 150.0)), step=1.0)
-        submitted = st.form_submit_button("Save Settings")
-        if submitted:
-            set_setting("firm_name", firm)
-            set_setting("default_rate", str(default_rate))
-            show_success("Settings saved!")
-            st.rerun()
-    st.info("Password can be changed by a user with admin rights via the Users page.")
+    if is_admin():
+        with st.form("settings_form"):
+            firm = st.text_input("Firm Name", value=get_setting("firm_name", "My Law Firm"))
+            default_rate = st.number_input("Default Hourly Rate ($)", value=float(get_setting("default_rate", 150.0)), step=1.0)
+            submitted = st.form_submit_button("Save Settings")
+            if submitted:
+                saved = set_settings({
+                    "firm_name": firm,
+                    "default_rate": str(default_rate),
+                }, st.session_state.user_id)
+                if saved:
+                    show_success("Settings saved!")
+                    st.rerun()
+                else:
+                    show_error("Settings were not saved; a current admin account is required.")
+    else:
+        st.info("Only an administrator can change settings.")
+    st.info("New accounts require a strong password. Legacy passwords are upgraded after a successful sign-in.")
 
 # ---------- Users (Admin only) ----------
 elif st.session_state.page == "Users":
@@ -1177,21 +1270,21 @@ elif st.session_state.page == "Users":
     users_df = get_all_users()
     st.dataframe(users_df, use_container_width=True)
 
-    # Add new user
+    # Adding accounts is available only through this admin-only screen.
     with st.form("add_user_form"):
         new_username = st.text_input("New Username")
-        new_password = st.text_input("New Password", type="password")
-        new_role = st.selectbox("Role", ["admin", "staff"])
+        new_password = st.text_input("New Password", type="password", help="At least 12 characters and at least three character categories.")
+        new_role = st.selectbox("Role", ["staff", "admin"])
         submitted = st.form_submit_button("Add User")
         if submitted:
-            if new_username and new_password:
-                if create_user(new_username, new_password, new_role):
+            try:
+                if create_user(new_username, new_password, new_role, st.session_state.user_id):
                     show_success(f"User {new_username} added.")
                     st.rerun()
                 else:
-                    show_error("Username already exists.")
-            else:
-                show_error("Username and password required.")
+                    show_error("User was not created. Check that the name is unused and your admin session is valid.")
+            except ValueError as exc:
+                show_error(str(exc))
 
     # Delete user (cannot delete self)
     st.subheader("Delete User")
@@ -1202,8 +1295,10 @@ elif st.session_state.page == "Users":
         selected_user_id = user_options[selected_user_label]
         if st.button("Delete User", type="primary"):
             if st.checkbox("I confirm deletion"):
-                delete_user(selected_user_id)
-                show_success("User deleted.")
-                st.rerun()
+                if delete_user(selected_user_id, st.session_state.user_id):
+                    show_success("User deleted.")
+                    st.rerun()
+                else:
+                    show_error("User was not deleted. The final admin account cannot be removed.")
     else:
         st.info("No other users to delete.")
